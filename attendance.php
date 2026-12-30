@@ -6,158 +6,62 @@ require_once __DIR__ . '/../includes/security.php';
 require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../includes/layout.php';
 
-$user = require_role(['admin']);
-$coordId = (int)$user['id'];
-
-$allGroups = db()->query("
-    SELECT rg.*, d.code AS department_code, s.name AS semester_name,
-           sup.full_name AS supervisor_name,
-           (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id = rg.id AND gm.status = 'accepted') AS member_count,
-           (SELECT COALESCE(SUM(CASE WHEN ta.supervisor_signed = 1 THEN 1 ELSE 0 END), 0) FROM thesis_attendance ta WHERE ta.group_id = rg.id) AS sup_ticks,
-           (SELECT COALESCE(SUM(CASE WHEN ta.coordinator_signed = 1 AND ta.week_number IN (4,8,12,16,20,24,28,32,36) THEN 1 ELSE 0 END), 0) FROM thesis_attendance ta WHERE ta.group_id = rg.id) AS coord_ticks
-    FROM research_groups rg
-    JOIN departments d ON d.id = rg.department_id
-    JOIN semesters s ON s.id = rg.semester_id
-    LEFT JOIN users sup ON sup.id = rg.supervisor_id
-    ORDER BY rg.updated_at DESC
-")->fetchAll();
-
-$selectedGid = (int)($_GET['group_id'] ?? ($_POST['group_id'] ?? 0));
-if ($selectedGid === 0 && !empty($allGroups)) {
-    $selectedGid = (int)$allGroups[0]['id'];
+$user = require_role(['student']);
+$group = get_student_group((int)$user['id']);
+if (!$group) {
+    flash('warning', 'Please form or join a research group first.');
+    redirect(url('student/group.php'));
 }
 
-$selectedGroup = null;
-foreach ($allGroups as $g) {
-    if ((int)$g['id'] === $selectedGid) {
-        $selectedGroup = $g;
-        break;
-    }
-}
+$gid = (int)$group['id'];
+$members = get_group_members($gid);
+$attMap = get_group_attendance_map($gid);
+$attStats = get_group_attendance_stats($gid, count($members));
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'toggle_attendance_ajax') {
-    verify_csrf();
-    if (!$selectedGroup) {
-        header('Content-Type: application/json');
-        http_response_code(404);
-        echo json_encode(['ok' => false, 'error' => 'Selected research group was not found.']);
-        exit;
-    }
-    handle_attendance_toggle_ajax($selectedGid, $coordId, $user['full_name'], 'coordinator', get_group_members($selectedGid));
-}
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'save_coordinator_attendance') {
-    verify_csrf();
-    if (!$selectedGroup) {
-        flash('error', 'Selected research group was not found.');
-        redirect(url('admin/attendance.php'));
-    }
-
-    $members = get_group_members($selectedGid);
-    $coordInput = is_array($_POST['coord'] ?? null) ? $_POST['coord'] : [];
-    $checkpoints = coordinator_checkpoint_weeks();
-
-    $upsert = db()->prepare("
-        INSERT INTO thesis_attendance (group_id, student_id, week_number, coordinator_signed, coordinator_signed_by, coordinator_signed_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE
-          coordinator_signed = VALUES(coordinator_signed),
-          coordinator_signed_by = VALUES(coordinator_signed_by),
-          coordinator_signed_at = IF(VALUES(coordinator_signed) = 1, COALESCE(coordinator_signed_at, VALUES(coordinator_signed_at)), NULL)
-    ");
-
-    $now = date('Y-m-d H:i:s');
-    $signedCount = 0;
-    db()->beginTransaction();
-    try {
-        foreach ($members as $m) {
-            $mId = (int)$m['id'];
-            foreach ($checkpoints as $w) {
-                $isTicked = !empty($coordInput[$mId][$w]) ? 1 : 0;
-                if ($isTicked) {
-                    $signedCount++;
-                }
-                $upsert->execute([
-                    $selectedGid,
-                    $mId,
-                    $w,
-                    $isTicked,
-                    $isTicked ? $coordId : null,
-                    $isTicked ? $now : null,
-                ]);
-            }
+$myId = (int)$user['id'];
+$mySupTicks = 0;
+$myPrePropTicks = 0;
+$myCoordTicks = 0;
+for ($w = 1; $w <= thesis_total_weeks(); $w++) {
+    if (!empty($attMap[$myId][$w]['supervisor_signed'])) {
+        $mySupTicks++;
+        if ($w <= thesis_proposal_week()) {
+            $myPrePropTicks++;
         }
-        db()->commit();
-    } catch (Throwable $e) {
-        db()->rollBack();
-        flash('error', 'Failed to save coordinator sign-offs: ' . $e->getMessage());
-        redirect(url('admin/attendance.php?group_id=' . $selectedGid));
     }
-
-    foreach ($members as $m) {
-        create_notification(
-            (int)$m['id'],
-            'user',
-            'Coordinator 4-Week Sign-Off Updated',
-            "Thesis Coordinator updated 4-week attendance sign-offs for {$selectedGroup['group_name']}.",
-            'info',
-            'student/attendance.php',
-            $coordId
-        );
+    if ($w % 4 === 0 && !empty($attMap[$myId][$w]['coordinator_signed'])) {
+        $myCoordTicks++;
     }
-    if (!empty($selectedGroup['supervisor_id'])) {
-        create_notification(
-            (int)$selectedGroup['supervisor_id'],
-            'user',
-            'Coordinator Signed Attendance Sheet',
-            "Coordinator updated 4-week attendance checkpoints for {$selectedGroup['group_name']}.",
-            'info',
-            'supervisor/attendance.php?group_id=' . $selectedGid,
-            $coordId
-        );
-    }
-    log_audit($coordId, $user['full_name'], 'admin', 'coordinator_attendance_updated', 'research_group', $selectedGid, "CoordSigns={$signedCount}");
-    flash('success', "Saved Coordinator 4-week attendance sign-offs for {$selectedGroup['group_name']} ({$signedCount} checkpoint sign-offs).");
-    redirect(url('admin/attendance.php?group_id=' . $selectedGid));
 }
 
-$members = $selectedGroup ? get_group_members($selectedGid) : [];
-$attMap = $selectedGroup ? get_group_attendance_map($selectedGid) : [];
-$attStats = $selectedGroup ? get_group_attendance_stats($selectedGid, count($members)) : null;
-
-render_header('Coordinator 36-Week Attendance Sign-Off', $user, 'admin/attendance.php');
+render_header('36-Week Thesis Attendance Sheet', $user, 'student/attendance.php');
 ?>
 
-<?php if (empty($allGroups)): ?>
-  <div class="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
-    No research groups registered yet.
+<div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+  <div class="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+    <div class="text-xs font-semibold text-slate-500">Thesis Timeline</div>
+    <div class="text-xl font-extrabold text-slate-900 mt-1">36 Weeks</div>
+    <div class="text-[11px] text-slate-500 mt-0.5">Proposal Milestone: Week 12</div>
   </div>
-<?php else: ?>
-  <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm mb-6">
-    <div class="flex flex-wrap items-center justify-between gap-4">
-      <div>
-        <h2 class="font-bold text-slate-900">Coordinator Attendance Review &amp; 4-Week Sign-Off</h2>
-        <p class="text-xs text-slate-500 mt-0.5">Review Supervisor weekly ticks (Weeks 1–36) and mark your Coordinator sign-off every 4 weeks (Weeks 4, 8, 12 [Proposal], 16, 20, 24, 28, 32, 36).</p>
-      </div>
-      <form method="GET" class="flex items-center gap-2">
-        <select name="group_id" onchange="this.form.submit()" class="px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-semibold">
-          <?php foreach ($allGroups as $g): ?>
-            <option value="<?= (int)$g['id'] ?>" <?= (int)$g['id'] === $selectedGid ? 'selected' : '' ?>>
-              <?= e($g['group_code'] . ' — ' . $g['group_name']) ?> (<?= (int)$g['sup_ticks'] ?> sup / <?= (int)$g['coord_ticks'] ?> coord)
-            </option>
-          <?php endforeach; ?>
-        </select>
-      </form>
+  <div class="bg-white rounded-2xl border border-emerald-200 p-4 shadow-sm">
+    <div class="text-xs font-semibold text-emerald-800">My Supervisor Signs</div>
+    <div class="text-xl font-extrabold text-emerald-700 mt-1"><?= $mySupTicks ?> / 36</div>
+    <div class="text-[11px] text-slate-500 mt-0.5">Group Total: <?= $attStats['sup_ticks'] ?> / <?= $attStats['sup_max_possible'] ?> (<?= $attStats['sup_pct_of_max'] ?>%)</div>
+  </div>
+  <div class="bg-white rounded-2xl border border-amber-200 p-4 shadow-sm">
+    <div class="text-xs font-semibold text-amber-800">Week 12 Proposal Readiness</div>
+    <div class="text-xl font-extrabold text-amber-700 mt-1"><?= $myPrePropTicks ?> / 12</div>
+    <div class="text-[11px] text-slate-500 mt-0.5">
+      <a href="<?= e(url('student/proposal.php')) ?>" class="font-bold text-emerald-700 hover:underline">Go to Proposal &rarr;</a>
     </div>
-
-    <?php if ($selectedGroup && $attStats): ?>
-      <?php render_attendance_summary_cards('Group & Supervisor', $selectedGroup['group_name'], 'Supervisor: ' . ($selectedGroup['supervisor_name'] ?: 'Unassigned'), $attStats); ?>
-    <?php endif; ?>
   </div>
+  <div class="bg-white rounded-2xl border border-blue-200 p-4 shadow-sm">
+    <div class="text-xs font-semibold text-blue-800">My Coordinator Signs</div>
+    <div class="text-xl font-extrabold text-blue-700 mt-1"><?= $myCoordTicks ?> / 9</div>
+    <div class="text-[11px] text-slate-500 mt-0.5">Every 4 Weeks (W4–W36)</div>
+  </div>
+</div>
 
-  <?php if ($selectedGroup): ?>
-    <?php render_attendance_matrix($members, $attMap, 'coordinator', $selectedGid, url('admin/attendance.php?group_id=' . $selectedGid)); ?>
-  <?php endif; ?>
-<?php endif; ?>
+<?php render_attendance_matrix($members, $attMap, 'student', $gid); ?>
 
 <?php render_footer(); ?>
